@@ -98,6 +98,16 @@ class AgentRateTest < Minitest::Test
     assert_equal "Opus 5.5 | ctx 119k / 1000k (12%)\n", out
   end
 
+  def test_statusline_rounds_float_used_percentage
+    out = statusline(
+      "model" => { "display_name" => "Gemini Neon (Low)" },
+      "context_window" => {
+        "context_window_size" => 1_048_576, "used_percentage" => 17.37265625,
+      },
+    )
+    assert_equal "Gemini Neon (Low) | ctx 0k / 1048k (17%)\n", out
+  end
+
   def test_statusline_missing_fields_print_zero
     assert_equal " | ctx 0k / 0k (0%)\n", statusline({})
   end

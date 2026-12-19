@@ -75,7 +75,7 @@ module AgentRate
     used = (u["input_tokens"] || 0) + (u["cache_creation_input_tokens"] || 0) + (u["cache_read_input_tokens"] || 0)
     model = (input["model"] || {})["display_name"] || ""
     size = c["context_window_size"] || 0
-    pct = c["used_percentage"] || 0
+    pct = (c["used_percentage"] || 0).to_f.round
     "#{model} | ctx #{used / 1000}k / #{size / 1000}k (#{pct}%)"
   end
 
