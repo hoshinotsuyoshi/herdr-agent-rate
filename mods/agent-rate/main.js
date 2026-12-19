@@ -1,6 +1,6 @@
-import { View, div, image } from "gpui-kit";
+import { View, div, image, PathBuilder } from "gpui-kit";
 import { Popover, h_flex, v_flex } from "gpui-base";
-import { exec, home, readTextFile, theme } from "herdr";
+import { appHome, checking, exec, home, props, readTextFile, theme, writeTextFile } from "herdr";
 
 // The 5-hour and weekly rate-limit windows of Claude, Codex and Antigravity, through agent-rate (bin/agent-rate).
 // Claude: `agent-rate statusline`, the Claude Code status line command, writes the status
@@ -19,8 +19,8 @@ const clamp = (x) => Math.max(0, Math.min(100, x));
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 const WINDOWS = [
-  { key: "five_hour", label: "5h", seconds: 5 * 3600, when: (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}` },
-  { key: "seven_day", label: "week", seconds: 7 * 86400, when: (d) => `${MONTHS[d.getMonth()]} ${d.getDate()}`, whenUsed: (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}` },
+  { key: "five_hour", label: "5h", seconds: 5 * 3600, sampleEvery: 300, when: (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}` },
+  { key: "seven_day", label: "week", seconds: 7 * 86400, sampleEvery: 7200, when: (d) => `${MONTHS[d.getMonth()]} ${d.getDate()}`, whenUsed: (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}` },
 ];
 
 // Each returns the JSON text, or null. A missing file or agent-rate shows "—" for that source
@@ -48,27 +48,144 @@ const SOURCES = [
   { key: "agy", label: "Antigravity", icon: "icons/antigravity.svg", read: readAgy },
 ];
 
+const liveReading = (rate, w, now) => {
+  const v = rate?.[w.key];
+  return Number.isFinite(v?.resets_at) && Number.isFinite(v.used_percentage) &&
+    v.resets_at > now ? v : null;
+};
+
+function updateHistory(previous, rate, now) {
+  const history = {};
+  for (const { key } of SOURCES) {
+    for (const w of WINDOWS) {
+      const id = `${key}-${w.key}`;
+      const reading = liveReading(rate[key], w, now);
+      const old = previous?.[id];
+      const reset = reading?.resets_at ?? old?.reset;
+      if (!Number.isFinite(reset) || reset <= now || reset - w.seconds > now) continue;
+      const start = reset - w.seconds;
+      const bucket = (at) => Math.floor((at - start) / w.sampleEvery);
+      const samples = [];
+      if (old?.reset === reset && Array.isArray(old.samples)) {
+        for (const sample of old.samples) {
+          if (!Array.isArray(sample)) continue;
+          const [at, used] = sample;
+          if (!Number.isFinite(at) || at < start || at > now ||
+              !Number.isFinite(used) || used < 0 || used > 100) continue;
+          const last = samples.at(-1);
+          if (!last || bucket(at) > bucket(last[0])) samples.push([at, used]);
+        }
+      }
+      if (reading) {
+        const point = [now, clamp(reading.used_percentage)];
+        const last = samples.at(-1);
+        if (!last || bucket(now) > bucket(last[0])) samples.push(point);
+        else if (last[1] !== point[1]) samples[samples.length - 1] = point;
+      }
+      history[id] = { reset, samples };
+    }
+  }
+  return history;
+}
+
+const PLOT = { width: 188, height: 43, inset: 3 };
+const plotX = (fraction) => PLOT.inset + fraction * (PLOT.width - 2 * PLOT.inset);
+const plotY = (percent) => PLOT.height - PLOT.inset - percent / 100 * (PLOT.height - 2 * PLOT.inset);
+
+// Like agent-usage's quota chart, paint bounded native paths over a fixed plot.
+// Cache the geometry so unrelated Herdr updates don't rebuild native paths.
+function usagePath(samples, start, seconds) {
+  const [at, used] = samples[0];
+  const path = PathBuilder.stroke(1.5).move_to(plotX((at - start) / seconds), plotY(used));
+  for (const [at, used] of samples.slice(1)) {
+    path.line_to(plotX((at - start) / seconds), plotY(used));
+  }
+  return path.build();
+}
+
 export default class Rate extends View {
   init(_props, cx) {
     this.rate = {};
+    this.history = {};
+    this.plotPaths = new Map();
     this.open = false;
+    if (checking()) return;
+    // Let the preview's window and pane acquire focus before opening.
+    if (props()?.initialOpen) {
+      cx.timer.after(2000, (cx) => {
+        this.open = true;
+        cx.notify();
+      });
+    }
     // The time bars move too, so redraw even when the files don't change
     cx.timer.every(10000, (cx) => this.refresh(cx));
     this.refresh(cx);
   }
 
   refresh(cx) {
+    if (this.refreshing) return;
+    this.refreshing = true;
     cx.spawn(async (cx) => {
-      for (const src of SOURCES) {
-        try {
-          const text = await src.read();
-          this.rate[src.key] = text?.trim() ? JSON.parse(text) : null;
-        } catch {
-          this.rate[src.key] = null;
+      try {
+        const rate = {};
+        for (const src of SOURCES) {
+          try {
+            const text = await src.read();
+            rate[src.key] = text?.trim() ? JSON.parse(text) : null;
+          } catch {
+            rate[src.key] = null;
+          }
         }
+        const file = `${appHome()}/agent-rate-history.json`;
+        const now = Math.floor(Date.now() / 1000);
+        this.rate = rate;
+        // Compare-and-swap keeps two copies from overwriting a newer reading.
+        // On an I/O error the chart can still accumulate samples in memory.
+        this.history = updateHistory(this.history, rate, now);
+        try {
+          const saved = await readTextFile(file);
+          let previous;
+          try { previous = JSON.parse(saved); } catch {}
+          if (previous) this.history = updateHistory(previous, rate, now);
+          const next = JSON.stringify(this.history);
+          if (next !== (saved ?? "{}")) await writeTextFile(file, next, saved);
+        } catch {
+          // A concurrent writer's samples will be read on the next refresh.
+        }
+      } finally {
+        this.refreshing = false;
+        cx.notify();
       }
-      cx.notify();
     });
+  }
+
+  chart(id, s, t) {
+    const { reset, samples } = this.history[id] ?? {};
+    if (!s.live || reset !== s.resetAt || !samples?.length ||
+        typeof globalThis.window?.paint_path !== "function") return null;
+
+    const start = reset - s.w.seconds;
+    const key = JSON.stringify([reset, samples]);
+    let plot = this.plotPaths.get(id);
+    if (plot?.key !== key) {
+      const pace = this.pacePath ??= PathBuilder.stroke(1)
+        .move_to(plotX(0), plotY(0)).line_to(plotX(1), plotY(100)).dash_array([3, 2]).build();
+      plot = { key, pace, usage: samples.length > 1 ? usagePath(samples, start, s.w.seconds) : null };
+      this.plotPaths.set(id, plot);
+    }
+    const paint = (path, color) =>
+      globalThis.window.paint_path(path, color).absolute().top(0).left(0).size_full();
+    const [at, used] = samples.at(-1);
+    const color = s.over ? t.blocked : t.accent;
+    return h_flex().gap(8)
+      .child(v_flex().w(30).flex_none().h(PLOT.height).justify_between().items_end()
+        .text_size(9).text_color(t.dim).child("100%").child("0%"))
+      .child(div().relative().w(PLOT.width).h(PLOT.height).overflow_hidden().rounded(3).bg(t.surface)
+        .child(div().absolute().left(3).right(3).top(plotY(50)).h(1).bg(t.border))
+        .child(paint(plot.pace, t.muted))
+        .when(plot.usage, (el) => el.child(paint(plot.usage, color)))
+        .child(div().absolute().left(plotX((at - start) / s.w.seconds) - 2).top(plotY(used) - 2)
+          .size(4).rounded(2).bg(color)));
   }
 
   render() {
@@ -76,14 +193,14 @@ export default class Rate extends View {
     const now = Date.now() / 1000;
 
     const windowState = (src, w) => {
-      const v = this.rate[src.key]?.[w.key];
-      // A window past resets_at counts from 0% again, so don't show the old value
-      const live = Boolean(v && v.resets_at > now);
+      const v = liveReading(this.rate[src.key], w, now);
+      // Once the window expires, wait for a reading with the new reset time.
+      const live = Boolean(v);
       const time = live ? clamp(100 - ((v.resets_at - now) / w.seconds) * 100) : null;
       const used = live ? clamp(v.used_percentage) : null;
       const over = live && used > time;
       const reset = live ? new Date(v.resets_at * 1000) : null;
-      return { w, live, time, used, over, reset };
+      return { w, live, time, used, over, reset, resetAt: v?.resets_at };
     };
 
     const snapshots = SOURCES.map((src) => {
@@ -171,12 +288,17 @@ export default class Rate extends View {
         .child(div().w(30).flex_none().text_color(pct === null ? t.dim : color === t.blocked ? t.blocked : t.foreground).child(text))
         .child(div().w(40).flex_none().text_color(t.dim).child(right));
 
-    const group = (src, s) =>
-      h_flex().id(`${src.key}-${s.w.key}`).gap(8).items_start()
-        .child(div().w(30).flex_none().text_color(t.dim).child(s.w.label))
-        .child(v_flex().flex_1().min_w(0)
-          .child(bar(`${src.key}-${s.w.key}-time`, "time", s.time, t.muted, s.live ? `${Math.round(s.time)}%` : "—", s.reset ? s.w.when(s.reset) : ""))
-          .child(bar(`${src.key}-${s.w.key}-used`, "used", s.used, s.over ? t.blocked : t.accent, s.live ? `${Math.round(s.used)}%` : "—", s.reset && s.w.whenUsed ? s.w.whenUsed(s.reset) : "")));
+    const group = (src, s) => {
+      const id = `${src.key}-${s.w.key}`;
+      const chart = this.open ? this.chart(id, s, t) : null;
+      return v_flex().id(id).gap(3)
+        .child(h_flex().gap(8).items_start()
+          .child(div().w(30).flex_none().text_color(t.dim).child(s.w.label))
+          .child(v_flex().flex_1().min_w(0)
+            .child(bar(`${id}-time`, "time", s.time, t.muted, s.live ? `${Math.round(s.time)}%` : "—", s.reset ? s.w.when(s.reset) : ""))
+            .child(bar(`${id}-used`, "used", s.used, s.over ? t.blocked : t.accent, s.live ? `${Math.round(s.used)}%` : "—", s.reset && s.w.whenUsed ? s.w.whenUsed(s.reset) : ""))))
+        .when(chart, (el) => el.child(chart));
+    };
 
     const detail = v_flex()
       .id("agent-rate-detail")
@@ -191,6 +313,11 @@ export default class Rate extends View {
       .border_color(t.border)
       .rounded(6)
       .shadow_lg()
+      .when(active.length > 0, (el) => el.child(
+        h_flex().justify_between().text_size(10)
+          .child(div().text_color(t.foreground).child("Usage history"))
+          .child(div().text_color(t.muted).child("Dashed = even pace")),
+      ))
       .children(
         snapshots.map(({ src, windows }) =>
           v_flex().id(src.key).gap(3)

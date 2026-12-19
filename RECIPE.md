@@ -12,12 +12,14 @@ The popover opens above the row and can be dismissed by clicking outside. Its de
 
 - **time**: "time" (28px, `dim`), a track (5px tall, radius 3, `hover`) filled with `muted` to the percent, the percent as an integer (30px, `foreground`), and the reset value (40px, `dim`): `HH:MM` for 5h, `Nov 19` (English month, then the day) for week, in local time.
 - **used**: "used", a track filled with `accent` to the percent (`blocked` when used is greater than time, and the percent text turns `blocked` too), the percent, and the weekly reset time (`HH:MM`, 24-hour local time) on the right in the same 40px `dim` column. The 5h row leaves that column empty.
+- **chart**: below each active window's bars, a 188×43px plot with 0%/100% labels, a dashed even-pace line, and a native `PathBuilder` usage line (or dot when only one sample exists), colored `blocked` when usage is ahead of time.
 
 A window with no value, or whose reset time has passed, shows empty tracks and "—" in `dim` for both percents.
 
 ## How it behaves
 
 - Reads all three sources when it starts and every 10 seconds after that, and redraws each time, so the time bars move even when nothing new arrives.
+- Persists samples for active windows to `${appHome()}/agent-rate-history.json` (every 5 minutes for 5h, every 2 hours for week; updates the latest bucket if the percentage changes) and clears old samples after reset.
 - Time percent = 100 − (resets_at − now) / window length × 100, clamped to 0–100. Window lengths: 5h = 18000 s, week = 604800 s. Used percent is the source's, clamped to 0–100.
 - Clicking the row opens or closes the popover; clicking outside closes it. Hovering the row changes its background to `hover`.
 - The values are the account's: any session of that tool updates them, but only when it gets a reply. After a reset, the window shows "—" until a session replies again.
@@ -25,7 +27,7 @@ A window with no value, or whose reset time has passed, shows empty tracks and "
 ## Built from
 
 - One mod, `mods/agent-rate/` (`mod.json`: `"place": "none"`, title "Claude / Codex / Antigravity rate limits"), placed by the layout as a block: `{ "type": "block", "content": { "mod": "agent-rate" }, "size": { "px": 32 } }`. No props.
-- `gpui-kit` (`View`, `div`, `image`), `gpui-base` (`Popover`, `h_flex`, `v_flex`), `herdr` (`exec`, `home`, `readTextFile`, `theme`). Theme colors: `chrome`, `border`, `dim`, `muted`, `accent`, `blocked`, `foreground`, `hover`.
+- `gpui-kit` (`View`, `div`, `image`, `PathBuilder`), `gpui-base` (`Popover`, `h_flex`, `v_flex`), `herdr` (`appHome`, `checking`, `exec`, `home`, `props`, `readTextFile`, `theme`, `writeTextFile`). Theme colors: `chrome`, `border`, `dim`, `muted`, `accent`, `blocked`, `foreground`, `hover`.
 - `cx.timer.every(10000, ...)` and `cx.spawn` reading each source in turn, then `cx.notify()`. No shell, so it runs the same on macOS, Linux and Windows.
 - Icons are Herdr's own `icons/claude.svg`, `icons/codex.svg`, and `icons/antigravity.svg`, drawn with `image(...)` (they are in color).
 - Claude source: `readTextFile` on `${home()}/.cache/claude/rate-limits.json`, a JSON object `{ "five_hour": { "used_percentage", "resets_at" }, "seven_day": { ... }, "updated_at" }` (`resets_at` in Unix seconds). Herdr doesn't write it: the Claude Code status line command must. This repo's `agent-rate statusline` does (or the jq snippet in the README).
